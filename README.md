@@ -6,10 +6,6 @@ O **MediaSense** é uma plataforma inteligente para upload, transcrição e aná
 
 ---
 
-https://github.com/user-attachments/assets/703bba20-f9fe-4b95-a722-34bd315bece7
-
-
-
 ## 🛠️ Tecnologias Utilizadas
 
 | Camada | Tecnologia | Descrição |
