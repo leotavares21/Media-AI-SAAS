@@ -1,7 +1,6 @@
 import os
 import json
 import redis
-import whisper
 import tempfile
 from app.core.celery_app import celery_app
 from app.core.s3 import download_file_from_s3
@@ -10,17 +9,36 @@ from app.models.job import Job, JobStatus
 from openai import OpenAI
 from dotenv import load_dotenv
 
-# Carrega as variáveis do arquivo .env para o sistema
+# Carrega as variáveis do arquivo .env para o sistema (ambiente local)
 load_dotenv()
 
-# Cliente Redis para emissão de eventos em tempo real
-redis_client = redis.Redis.from_url("redis://localhost:6379/0")
-
-# Carrega o modelo do Whisper na inicialização do Worker
-whisper_model = whisper.load_model("base")
+# Usa a variável de ambiente REDIS_URL (Upstash em produção) ou localhost como fallback
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+redis_client = redis.Redis.from_url(REDIS_URL)
 
 # Obtém a pasta temporária do sistema operacional de forma cross-platform
 TEMP_DIR = tempfile.gettempdir()
+
+
+def get_groq_client() -> OpenAI:
+    """Retorna o cliente da SDK OpenAI apontando para a Groq Cloud."""
+    return OpenAI(
+        base_url="https://api.groq.com/openai/v1",
+        api_key=os.environ.get("GROQ_API_KEY")
+    )
+
+
+def transcribe_audio_with_groq(file_path: str) -> str:
+    """Envia o arquivo de áudio/vídeo para a API Whisper da Groq."""
+    client = get_groq_client()
+    with open(file_path, "rb") as audio_file:
+        transcription = client.audio.transcriptions.create(
+            file=audio_file,
+            model="whisper-large-v3",
+            response_format="text"
+        )
+    return str(transcription).strip()
+
 
 def generate_ai_insights(transcription_text: str) -> dict:
     """Envia a transcrição para a API da Groq e retorna resumo, sentimento e tópicos."""
@@ -31,17 +49,13 @@ def generate_ai_insights(transcription_text: str) -> dict:
             "topics": []
         }
 
-    # Conecta à API da Groq utilizando a SDK da OpenAI
-    client = OpenAI(
-         base_url="https://api.groq.com/openai/v1",
-         api_key=os.environ.get("GROQ_API_KEY")
-    )
+    client = get_groq_client()
 
     prompt = f"""
     Analise o texto transcrito abaixo e extraia as seguintes informações:
-    1. "summary": Um resumo claro de 2 a 3 frases.
-    2. "sentiment": Escolha estritamente UM entre ["Positivo", "Negativo", "Neutro"].
-    3. "topics": Uma lista com 2 a 5 palavras-chave/temas abordados.
+1. "summary": Um resumo claro de 2 a 3 frases.
+2. "sentiment": Escolha estritamente UM entre ["Positivo", "Negativo", "Neutro"].
+3. "topics": Uma lista com 2 a 5 palavras-chave/temas abordados.
 
     Responda EXCLUSIVAMENTE em formato JSON estrito, sem formatação markdown extra:
     {{
@@ -56,12 +70,12 @@ def generate_ai_insights(transcription_text: str) -> dict:
 
     try:
         response = client.chat.completions.create(
-            model="openai/gpt-oss-120b",  # Modelo rápido e gratuito na Groq
+            model="openai/gpt-oss-120b",
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
             temperature=0.3
         )
-        
+
         content = response.choices[0].message.content
         if content is None:
             raise ValueError("A API retornou uma resposta vazia.")
@@ -98,47 +112,37 @@ def notify_progress(job_id: str, status: str, progress: int, message: str):
 
 @celery_app.task(bind=True)
 def process_media_task(self, s3_key: str, job_id: str):
-    # Gera o caminho correto usando os.path.join (funciona no Windows e Linux)
     file_name = f"{job_id}_{os.path.basename(s3_key)}"
     local_path = os.path.join(TEMP_DIR, file_name)
 
     db = SessionLocal()
 
     try:
-        # Garante que o diretório exista antes do download
         os.makedirs(os.path.dirname(local_path), exist_ok=True)
+
         # 1. Notifica início e atualiza banco
-        notify_progress(job_id, "PROCESSING", 10, "Baixando mídia do MinIO...")
+        notify_progress(job_id, "PROCESSING", 10, "Baixando mídia do Storage...")
         job = db.query(Job).filter(Job.id == job_id).first()
         if job:
             job.status = JobStatus.PROCESSING
             job.progress = 10
             db.commit()
 
-        # Baixa o arquivo do MinIO para o disco temporário do worker
+        # Baixa o arquivo do Storage (MinIO/R2) para o disco temporário do worker
         download_file_from_s3(s3_key, local_path)
 
-        # 2. Transcrição com Whisper
+        # 2. Transcrição via Groq Whisper API (0 MB de RAM local)
         notify_progress(job_id, "PROCESSING", 40, "Transcrevendo áudio com Whisper...")
-        transcription_result = whisper_model.transcribe(local_path)
-        transcription_value = transcription_result.get("text", "")
-        transcription_text = (
-            transcription_value.strip()
-            if isinstance(transcription_value, str)
-            else " ".join(str(item) for item in transcription_value).strip()
-        )
+        transcription_text = transcribe_audio_with_groq(local_path)
 
-        # Notificação de progresso
+        # 3. Extração de insights
         notify_progress(job_id, "PROCESSING", 80, "Gerando resumo e tópicos com IA...")
-
-        # Chamada dinâmica real usando o texto transcrito do Whisper
         ai_insights = generate_ai_insights(transcription_text)
 
         summary_text = ai_insights["summary"]
         sentiment = ai_insights["sentiment"]
         topics = ai_insights["topics"]
 
-        # Estrutura final enviada para o frontend e banco de dados
         result_payload = {
             "job_id": job_id,
             "transcription": transcription_text,
@@ -162,7 +166,6 @@ def process_media_task(self, s3_key: str, job_id: str):
 
     except Exception as e:
         db.rollback()
-        # Notifica falha via SSE e atualiza status de erro no PostgreSQL
         notify_progress(job_id, "FAILED", 0, f"Erro: {str(e)}")
         job = db.query(Job).filter(Job.id == job_id).first()
         if job:
