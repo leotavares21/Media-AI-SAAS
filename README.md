@@ -64,6 +64,10 @@ GROQ_API_KEY=gsk_sua_chave_groq_aqui
 
 ---
 
+## 🎬 Demonstração
+
+![MediaSense Demo](<img width="1280" height="663" alt="chrome-capture-2026-11-28" src="https://github.com/user-attachments/assets/cd5c0003-78db-4006-bc46-f8bdc121eb60" />)
+
 ## 🧪 Como Executar e Testar o Aplicativo
 
 ### 1. Pré-requisitos
